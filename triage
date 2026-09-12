@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+[[ $# -eq 1 ]] || { echo "usage: triage ALERT_NAME" >&2; exit 1; }
+[[ -n "${PROM_URL:-}" ]] || { echo "error: PROM_URL is not set" >&2; exit 1; }
+command -v jq >/dev/null 2>&1 || { echo "error: jq is required" >&2; exit 1; }
+
+get_json() {
+  local url=$1 out=$2; shift 2
+  local code
+  code=$(curl -sS -o "$out" -w '%{http_code}' "$@" "$url") || {
+    echo "error: failed to reach $url" >&2; exit 1
+  }
+  [[ "$code" == "200" ]] || { echo "error: $url returned HTTP $code" >&2; exit 1; }
+}
+
+name=$1
+rules=$(mktemp); alerts=$(mktemp); state=$(mktemp); values=$(mktemp)
+trap 'rm -f "$rules" "$alerts" "$state" "$values"' EXIT
+
+get_json "$PROM_URL/api/v1/rules" "$rules"
+match=$(jq -r --arg q "$name" '
+  .data.groups[].rules[]? |
+  select(.type == "alerting") |
+  (.name // "") as $n |
+  select(($n|ascii_downcase) == ($q|ascii_downcase)) |
+  [$n, (.labels.severity // "warning"), (.annotations.runbook_url // "none"), (.query // "")] | @tsv
+' "$rules" | head -n 1)
+if [[ -z "$match" ]]; then
+  suggestions=$(jq -r '.data.groups[].rules[]? | select(.type == "alerting") | (.name // "") // empty' "$rules" | head -n 5 | paste -sd ', ' -)
+  echo "No rule matched '$name'. Closest matches: ${suggestions:-none}" >&2
+  exit 1
+fi
+IFS=$'\t' read -r alert_name severity runbook query <<<"$match"
+printf '%s  (%s)\nrunbook: %s\n' "$alert_name" "$severity" "$runbook"
+
+query_alerts=$(printf 'ALERTS{alertname=%s,alertstate="firing"}' "$(printf '%s' "$name" | jq -Rrs @json)")
+get_json "$PROM_URL/api/v1/query" "$alerts" --get --data-urlencode "query=$query_alerts"
+count=$(jq -r '.data.result | length' "$alerts")
+if [[ "$count" == "0" ]]; then
+  echo "no firing series"
+  exit 0
+fi
+printf 'firing (%s):\n' "$count"
+
+state_query=$(printf 'ALERTS_FOR_STATE{alertname=%s}' "$(printf '%s' "$name" | jq -Rrs @json)")
+get_json "$PROM_URL/api/v1/query" "$state" --get --data-urlencode "query=$state_query"
+if [[ -n "$query" ]]; then
+  get_json "$PROM_URL/api/v1/query" "$values" --get --data-urlencode "query=$query"
+fi
+
+declare -A firing_for
+while IFS=$'\t' read -r inst ts; do
+  firing_for["$inst"]="${ts}"
+done < <(jq -r '.data.result[]? | [.metric.instance, (.value[1] // "0")] | @tsv' "$state")
+
+declare -A value_by_instance
+while IFS=$'\t' read -r inst val; do
+  value_by_instance["$inst"]="${val}"
+done < <(jq -r '.data.result[]? | [.metric.instance, (.value[1] // "0")] | @tsv' "$values")
+
+now=$(date +%s)
+while IFS=$'\t' read -r inst _; do
+  val=${value_by_instance[$inst]:-1}
+  ts=${firing_for[$inst]:-0}
+  sec=$(( now - ts ))
+  if (( sec >= 3600 )); then dur="$(($sec / 3600))h"; elif (( sec >= 60 )); then dur="$(($sec / 60))m"; else dur="${sec}s"; fi
+  printf '  %s  %s  for %s\n' "$inst" "$val" "$dur"
+done < <(jq -r '.data.result[]? | [.metric.instance, (.value[1] // "0")] | @tsv' "$alerts")
