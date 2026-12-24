@@ -16,6 +16,7 @@ import json
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qs, urlparse
 
 now = int(time.time())
 rules = {
@@ -45,17 +46,20 @@ values = {"status": "success", "data": {"result": [
 
 class H(BaseHTTPRequestHandler):
     def do_GET(self):
-        path = self.path.lower()
+        url = urlparse(self.path)
+        query = parse_qs(url.query).get('query', [''])[0]
+        # Like Prometheus, match the alert name exactly.
+        named = 'alertname="HighMemoryUsage"' in query
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
         self.end_headers()
-        if path.startswith('/api/v1/rules'):
+        if url.path == '/api/v1/rules':
             self.wfile.write(json.dumps(rules).encode())
-        elif 'alertstate%3d%22firing%22' in path:
+        elif query.startswith('ALERTS{') and named:
             self.wfile.write(json.dumps(alerts).encode())
-        elif 'alerts_for_state' in path:
+        elif query.startswith('ALERTS_FOR_STATE{') and named:
             self.wfile.write(json.dumps(state).encode())
-        elif 'node_memory_utilization' in path:
+        elif query.startswith('node_memory_utilization'):
             self.wfile.write(json.dumps(values).encode())
         else:
             self.wfile.write(b'{"status":"success","data":{"result":[]}}')
@@ -68,7 +72,10 @@ PY
 python3 /tmp/triage_fakeserver.py "$PORT" >/tmp/triage_fakeserver.log 2>&1 &
 server_pid=$!
 trap 'kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true' EXIT
-sleep 1
+for _ in {1..50}; do
+  curl -s -o /dev/null "http://127.0.0.1:$PORT/" && break
+  sleep 0.2
+done
 
 out=$(PROM_URL="http://127.0.0.1:$PORT" ./triage HighMemoryUsage)
 printf '%s\n' "$out"
@@ -78,5 +85,10 @@ grep -q 'runbook: https://example.com/runbooks/high-memory' <<<"$out"
 grep -q 'node-01  87.4  for 12m' <<<"$out"
 grep -q 'node-04  91.2  for 4m' <<<"$out"
 grep -q 'node-07  88.0  for 4m' <<<"$out"
+
+# The rule is found whatever the case, so the series must be too.
+[[ $(PROM_URL="http://127.0.0.1:$PORT" ./triage highmemoryusage) == "$out" ]] || {
+  echo 'FAIL: a name typed in another case hides the firing series' >&2; exit 1
+}
 
 echo 'triage test passed'

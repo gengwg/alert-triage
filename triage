@@ -34,7 +34,7 @@ fi
 IFS=$'\t' read -r alert_name severity runbook query <<<"$match"
 printf '%s  (%s)\nrunbook: %s\n' "$alert_name" "$severity" "$runbook"
 
-query_alerts=$(printf 'ALERTS{alertname=%s,alertstate="firing"}' "$(printf '%s' "$name" | jq -Rrs @json)")
+query_alerts=$(printf 'ALERTS{alertname=%s,alertstate="firing"}' "$(printf '%s' "$alert_name" | jq -Rrs @json)")
 get_json "$PROM_URL/api/v1/query" "$alerts" --get --data-urlencode "query=$query_alerts"
 count=$(jq -r '.data.result | length' "$alerts")
 if [[ "$count" == "0" ]]; then
@@ -43,7 +43,7 @@ if [[ "$count" == "0" ]]; then
 fi
 printf 'firing (%s):\n' "$count"
 
-state_query=$(printf 'ALERTS_FOR_STATE{alertname=%s}' "$(printf '%s' "$name" | jq -Rrs @json)")
+state_query=$(printf 'ALERTS_FOR_STATE{alertname=%s}' "$(printf '%s' "$alert_name" | jq -Rrs @json)")
 get_json "$PROM_URL/api/v1/query" "$state" --get --data-urlencode "query=$state_query"
 if [[ -n "$query" ]]; then
   get_json "$PROM_URL/api/v1/query" "$values" --get --data-urlencode "query=$query"
